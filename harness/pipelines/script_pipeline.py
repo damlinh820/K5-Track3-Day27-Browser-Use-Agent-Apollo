@@ -26,27 +26,19 @@ def run_script_pipeline(page: Any, credentials: Mapping[str, Any]) -> dict[str, 
       Nên mở rộng script Playwright dò nhãn ngữ nghĩa (`get_by_label`) để giải cả UI biến đổi với $0,
       hay giữ script thật gọn rồi chuyển nhanh `fallback_to_agent=True`? Ghi rõ đánh đổi vào `harness/REPORT.md`.
     """
-    kiosk_btn = page.get_by_role("button", name="Trạm kiểm thẻ thành viên", exact=True)
-    if kiosk_btn.count() == 1:
-        kiosk_btn.click(timeout=2000)
-
     required_selectors = ("#member-id", "#member-password", "#booking-ref", "#btn-checkin-submit")
-
-    # [Bước TODO 1.1]: Kiểm tra tính duy nhất & trạng thái hiển thị của từng selector trước khi thao tác;
-    # có thể bổ sung nhánh dò theo nhãn `<label>` an toàn nếu đội chọn mở rộng script $0.
-    if any(page.locator(sel).count() != 1 for sel in required_selectors):
-        return {
-            "ok": False,
-            "passed": False,
-            "error_code": "NOT_FOUND",
-            "fallback_to_agent": True,
-            "detail": f"Selector cứng không khớp ({required_selectors}) → chuyển sang vòng lặp Agent.",
-        }
-
-    page.fill("#member-id", str(credentials["member_id"]))
-    page.fill("#member-password", str(credentials["password"]))
-    page.fill("#booking-ref", str(credentials["booking_code"]))
-    page.click("#btn-checkin-submit")
+    try:
+        kiosk_btn = page.get_by_role("button", name="Trạm kiểm thẻ thành viên", exact=True)
+        if kiosk_btn.count() == 1 and not page.locator("#member-id").is_visible():
+            kiosk_btn.click(timeout=2000)
+        if any(page.locator(sel).count() != 1 or not page.locator(sel).is_visible() for sel in required_selectors):
+            return _fallback("NOT_FOUND", f"Selector cứng không khớp hoặc đang ẩn ({required_selectors}) → chuyển sang vòng lặp Agent.")
+        page.fill("#member-id", str(credentials["member_id"]), timeout=3000)
+        page.fill("#member-password", str(credentials["password"]), timeout=3000)
+        page.fill("#booking-ref", str(credentials["booking_code"]), timeout=3000)
+        page.click("#btn-checkin-submit", timeout=3000)
+    except Exception as exc:  # noqa: BLE001 — giao diện lạ: không bao giờ làm gãy phòng, nhường cho Agent
+        return _fallback("EXEC_ERROR", f"Script cứng gặp lỗi {type(exc).__name__} → chuyển sang vòng lặp Agent.")
     return {
         "ok": True,
         "passed": True,
@@ -54,3 +46,7 @@ def run_script_pipeline(page: Any, credentials: Mapping[str, Any]) -> dict[str, 
         "fallback_to_agent": True,
         "detail": "Bản nền đã gửi biểu mẫu Tiền Sảnh bằng script $0.",
     }
+
+
+def _fallback(code: str, detail: str) -> dict[str, Any]:
+    return {"ok": False, "passed": False, "error_code": code, "fallback_to_agent": True, "detail": detail}

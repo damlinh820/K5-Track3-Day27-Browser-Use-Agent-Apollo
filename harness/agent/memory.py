@@ -4,7 +4,16 @@ from __future__ import annotations
 import re
 from typing import Any, Mapping
 
-from harness.agent.apollo_common import STAMP_RX, classify_field, digits, fold, is_form_control, lock_state
+from harness.agent.apollo_common import (
+    STAMP_RX,
+    classify_field,
+    closeup_lines,
+    digits,
+    fold,
+    is_form_control,
+    lock_state,
+    rule_lines,
+)
 from harness.runtime.memory_schema import ensure_memory_structure
 from harness.runtime.types import Snapshot
 
@@ -12,9 +21,11 @@ from harness.runtime.types import Snapshot
 _RECEIVER_RX = re.compile(r"(?i:Tài khoản nhận cọc)[^\n]*?[:\n]\s*(TK-[A-Z0-9-]+?)(?=[A-Z][a-z]|[^A-Z0-9-]|$)")
 _AMOUNT_RX = re.compile(r"Mức cọc quy định[^\d\n]*\n?\s*(\d{1,3}(?:[.,]\d{3})+|\d{4,})\s*(?:đ|VND|₫)", re.I)
 _DRAWER_RX = re.compile(r"Ngăn kệ số\s*:?\s*(\d)\b", re.I)
-_YEAR_RX = re.compile(r"Năm xuất bản\s*:?\s*\n?\s*(\d{4})\b", re.I)
+_YEAR_RX = re.compile(r"(?m)^Năm[^\n:\d]{0,24}:?\s*\n?\s*(\d{4})\b")
+# Tài khoản nhận khi đề đổi nhãn: mã định danh đầu tiên sau «Số dư đầu phiên» trên thẻ ví (dính «Copy»).
+_RECEIVER2_RX = re.compile(r"Số dư đầu phiên[^\n]*\n(?:[^\n]*\n){0,3}?\s*([A-Z][A-Z0-9]*(?:-[A-Z0-9]+)+?)(?=Copy|[ \t]*$)", re.M)
+_REQUEST2_RX = re.compile(r"(?m)^(?=.{50,})(?=.*(?:hãy|giúp|nhờ|cần)).*(?:lấy|chọn|tìm|rút|mang)\b.*$", re.I)
 _REQUEST_RX = re.compile(r"(?:lấy giúp|nhờ bạn|rút giúp|tìm giúp)[^\n]*:\s*\n*(.+)", re.I)
-_RULE_LINE_RX = re.compile(r"(?:trước|từ|sau|đến|tới)\s+năm\s+\d{4}.*(?:dùng|nhận tại)", re.I)
 _HELD_RX = re.compile(r"(?:đang cầm|xác nhận ấn bản|ấn bản đã xác nhận)\s*:?\s*(LC-\d{2,4})", re.I)
 _UNLOCK_BTN_RX = re.compile(r"mo chot|mo khoa hop")
 _REFILLED_RX = re.compile(r"dien lai|da dien du|hop le")
@@ -121,7 +132,7 @@ def update_memory(
     state = lock_state(text, statuses)
 
     # ---- 3.1 Dữ kiện bền từ Khay ví / Ngăn thẻ / Hồ sơ / Quy chế / Tờ dặn (channel dom_text + exact_text có trên trang)
-    m_recv = _RECEIVER_RX.search(text)
+    m_recv = _RECEIVER_RX.search(text) or _RECEIVER2_RX.search(text)
     if m_recv:
         _put_verified(memory, "wallet_receiver", m_recv.group(1), durability="durable", channel="dom_text",
                       step=step, exact_text=m_recv.group(1))
@@ -138,15 +149,15 @@ def update_memory(
     if m_year:
         _put_verified(memory, "publish_year", m_year.group(1), durability="durable", channel="dom_text",
                       step=step, exact_text=m_year.group(1))
-    m_req = _REQUEST_RX.search(text)
-    if m_req and m_req.group(1).strip():
-        req = m_req.group(1).strip()[:400]
+    m_req = _REQUEST_RX.search(text) or _REQUEST2_RX.search("\n".join(closeup_lines(snapshot)))
+    req = ((m_req.group(1) if m_req.re is _REQUEST_RX else m_req.group(0)) or "").strip()[:400] if m_req else ""
+    if req:
         _put_verified(memory, "librarian_request", req, durability="durable", channel="dom_text",
                       step=step, exact_text=req[:60])
-    rule_lines = [ln.strip() for ln in text.splitlines() if _RULE_LINE_RX.search(ln)]
-    if len(rule_lines) >= 2:
-        _put_verified(memory, "storage_rules", "\n".join(rule_lines)[:600], durability="durable", channel="dom_text",
-                      step=step, exact_text=rule_lines[0][:60])
+    rules = rule_lines(text)
+    if len(rules) >= 2:
+        _put_verified(memory, "storage_rules", "\n".join(rules)[:900], durability="durable", channel="dom_text",
+                      step=step, exact_text=rules[0][:60])
 
     # Bảo toàn mã tem nạp sẵn (test khởi đầu giữa chừng) dưới dạng dữ kiện bền
     pre = memory.get("selected_stamp")

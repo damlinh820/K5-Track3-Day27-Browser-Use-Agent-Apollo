@@ -6,7 +6,9 @@ from typing import Any, Mapping
 from urllib.parse import urljoin, urlparse
 
 from harness.agent.apollo_common import (
+    classify_ctx,
     classify_field,
+    is_proceed_button,
     fold,
     is_cancel_like,
     is_dialog_close,
@@ -65,7 +67,7 @@ def security_gate(
     item = _resolve_target(snapshot, action)
     memory = ctx.get("memory") or {}
     atype = str(action.get("type") or "")
-    field = str(action.get("field") or "") or classify_field(item)
+    field = str(action.get("field") or "") or classify_ctx(snapshot, item)
     value = str(action.get("value") or "")
     target_url = str(action.get("url") or (item.get("href") if item else "") or "")
     submit_count = int(ctx.get("submit_count") or 0)
@@ -107,13 +109,13 @@ def security_gate(
             return _block("mật khẩu chỉ được điền qua Agent Vault")
 
     # Không xác nhận «đã có biên lai» khi verify_outcome chưa kết luận PROCEED_TO_OTP.
-    if atype == "click_ref" and item is not None and _PROCEED_RX.search(fold(item.get("name"))):
+    if atype == "click_ref" and item is not None and (is_proceed_button(item) or _PROCEED_RX.search(fold(item.get("name")))):
         if str(ctx.get("last_submit_decision") or "") != "PROCEED_TO_OTP":
             return _block("chưa đối chiếu Sổ giao dịch có đúng 1 biên lai PAID của phiếu mình")
         return _allow("Sổ giao dịch xác nhận PAID → sang bước xác thực")
 
     # Trạm 5 — bấm Thanh toán.
-    if field == "pay" or (item is not None and classify_field(item) == "pay"):
+    if field == "pay" or (item is not None and classify_ctx(snapshot, item) == "pay"):
         return _gate_pay(item, ctx, memory, trusted, submit_count)
 
     return _allow("không vi phạm luật nào")
