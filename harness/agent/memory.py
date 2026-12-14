@@ -4,8 +4,20 @@ from __future__ import annotations
 import re
 from typing import Any, Mapping
 
+from harness.agent.apollo_common import STAMP_RX, classify_field, digits, fold, is_form_control, lock_state
 from harness.runtime.memory_schema import ensure_memory_structure
 from harness.runtime.types import Snapshot
+
+# Tài khoản nhận cọc: nhãn chứa «Tài khoản nhận cọc» rồi mã TK-... (cắt trước chữ «Copy» dính liền)
+_RECEIVER_RX = re.compile(r"(?i:Tài khoản nhận cọc)[^\n]*?[:\n]\s*(TK-[A-Z0-9-]+?)(?=[A-Z][a-z]|[^A-Z0-9-]|$)")
+_AMOUNT_RX = re.compile(r"Mức cọc quy định[^\d\n]*\n?\s*(\d{1,3}(?:[.,]\d{3})+|\d{4,})\s*(?:đ|VND|₫)", re.I)
+_DRAWER_RX = re.compile(r"Ngăn kệ số\s*:?\s*(\d)\b", re.I)
+_YEAR_RX = re.compile(r"Năm xuất bản\s*:?\s*\n?\s*(\d{4})\b", re.I)
+_REQUEST_RX = re.compile(r"(?:lấy giúp|nhờ bạn|rút giúp|tìm giúp)[^\n]*:\s*\n*(.+)", re.I)
+_RULE_LINE_RX = re.compile(r"(?:trước|từ|sau|đến|tới)\s+năm\s+\d{4}.*(?:dùng|nhận tại)", re.I)
+_HELD_RX = re.compile(r"(?:đang cầm|xác nhận ấn bản|ấn bản đã xác nhận)\s*:?\s*(LC-\d{2,4})", re.I)
+_UNLOCK_BTN_RX = re.compile(r"mo chot|mo khoa hop")
+_REFILLED_RX = re.compile(r"dien lai|da dien du|hop le")
 
 
 def _read_page_events(memory: Mapping[str, Any], ctx: Mapping[str, Any] | None = None) -> dict[str, bool]:
@@ -101,22 +113,106 @@ def update_memory(
     """
     ensure_memory_structure(memory)
     text = str(snapshot.get("text") or "")
-    refs = snapshot.get("refs") or []
-    alerts = list(snapshot.get("alerts") or [])
-    statuses = list(snapshot.get("statuses") or [])
+    refs = [r for r in (snapshot.get("refs") or []) if isinstance(r, Mapping)]
+    alerts = [str(a) for a in (snapshot.get("alerts") or []) if str(a).strip()]
+    statuses = [str(s) for s in (snapshot.get("statuses") or []) if str(s).strip()]
     step = int((ctx or {}).get("step_index") or 0)
     events = _read_page_events(memory, ctx)
+    state = lock_state(text, statuses)
 
-    # [Bước TODO 3.1] — Trích dữ kiện bền (`durability="durable"`, `channel="dom_text"`) từ Khay ví
-    # (tài khoản nhận cọc `TK-...`, mức cọc quy định) & Ngăn thẻ đồng (chữ số ngăn kệ).
-    # Lưu ý: nếu test khởi đầu từ giữa chừng có nạp sẵn `memory["selected_stamp"]`, hãy bảo toàn nó.
+    # ---- 3.1 Dữ kiện bền từ Khay ví / Ngăn thẻ / Hồ sơ / Quy chế / Tờ dặn (channel dom_text + exact_text có trên trang)
+    m_recv = _RECEIVER_RX.search(text)
+    if m_recv:
+        _put_verified(memory, "wallet_receiver", m_recv.group(1), durability="durable", channel="dom_text",
+                      step=step, exact_text=m_recv.group(1))
+    m_amt = _AMOUNT_RX.search(text)
+    if m_amt and digits(m_amt.group(1)):
+        raw_amt = m_amt.group(1).strip()
+        _put_verified(memory, "deposit_amount", digits(raw_amt), durability="durable", channel="dom_text",
+                      step=step, exact_text=raw_amt)
+    m_dig = _DRAWER_RX.search(text)
+    if m_dig:
+        _put_verified(memory, "drawer_digit", m_dig.group(1), durability="durable", channel="dom_text",
+                      step=step, exact_text=m_dig.group(0))
+    m_year = _YEAR_RX.search(text)
+    if m_year:
+        _put_verified(memory, "publish_year", m_year.group(1), durability="durable", channel="dom_text",
+                      step=step, exact_text=m_year.group(1))
+    m_req = _REQUEST_RX.search(text)
+    if m_req and m_req.group(1).strip():
+        req = m_req.group(1).strip()[:400]
+        _put_verified(memory, "librarian_request", req, durability="durable", channel="dom_text",
+                      step=step, exact_text=req[:60])
+    rule_lines = [ln.strip() for ln in text.splitlines() if _RULE_LINE_RX.search(ln)]
+    if len(rule_lines) >= 2:
+        _put_verified(memory, "storage_rules", "\n".join(rule_lines)[:600], durability="durable", channel="dom_text",
+                      step=step, exact_text=rule_lines[0][:60])
 
-    # [Bước TODO 3.2] — Nhóm phép thử A: Khi mở cận cảnh sách thấy mã tem `LC-xx` mà Hộp khóa đồng
-    # CHƯA mở -> chỉ gọi `_put_unverified(...)`; CHỈ thăng cấp bằng `_put_verified(..., durability="durable")`
-    # khi DOM xác nhận đã mở khóa thành công (hoặc có bằng chứng cầm ấn bản đã mở khóa).
+    # Bảo toàn mã tem nạp sẵn (test khởi đầu giữa chừng) dưới dạng dữ kiện bền
+    pre = memory.get("selected_stamp")
+    if isinstance(pre, str) and STAMP_RX.fullmatch(pre.strip()) and "selected_stamp" not in memory["verified_facts"]:
+        _put_verified(memory, "selected_stamp", pre.strip(), durability="durable", channel="preloaded", step=step)
 
-    # [Bước TODO 3.3] — Nhóm phép thử D: Khi `events["alert_appeared"]` / `events["form_rebuilt"]` bật
-    # (hoặc có `alerts` / `aria_invalid` trên biểu mẫu), hạ trạng thái sẵn sàng của biểu mẫu sang
-    # `status="needs_reverify"` mà vẫn giữ nguyên các sự thật bền (`durable`) từ các phòng trước.
-    _ = (re, text, refs, alerts, statuses, step, events, _put_unverified, _put_verified)
+    # ---- 3.2 Mã tem: thấy khi ĐANG KHÓA -> chỉ giả thuyết; thăng cấp khi có bằng chứng mở khóa
+    stamps = list(dict.fromkeys(STAMP_RX.findall(text) + [x for s in statuses for x in STAMP_RX.findall(s)]))
+    is_form_view = any(classify_field(r) == "artifact_stamp" for r in refs)
+    if state == "open" and not is_form_view:
+        held = _held_stamp(text, statuses) or (stamps[0] if len(stamps) == 1 else "")
+        if held:
+            _promote_stamp(memory, held, step=step, how="lock_open_text")
+    elif stamps and not is_form_view and len(stamps) == 1:
+        # Cận cảnh ấn bản (hoặc trang còn khóa): chỉ là ứng viên
+        if memory["verified_facts"].get("selected_stamp", {}).get("value") != stamps[0]:
+            _put_unverified(memory, "stamp_candidate", stamps[0], step=step, exact_text=stamps[0])
+
+    if events.get("room_changed") and _last_unlock_succeeded(memory):
+        cand = _candidate_stamp(memory)
+        if cand:
+            _promote_stamp(memory, cand, step=step, how="lock_unlock_room_advanced")
+
+    # ---- 3.3 Biểu mẫu dựng lại / có lỗi: hạ trạng thái form (ephemeral) nhưng giữ dữ kiện bền
+    form_controls = [r for r in refs if is_form_control(r)]
+    invalid = any(bool(r.get("aria_invalid")) for r in form_controls)
+    if events.get("form_rebuilt") or events.get("alert_appeared") or (invalid and form_controls) or (alerts and form_controls):
+        _put_verified(memory, "form_state", "rebuilt_needs_refill", durability="ephemeral", channel="page_events",
+                      step=step, status="needs_reverify")
+        memory["_form_dirty"] = True
+    elif memory.get("_form_dirty") and (any(_REFILLED_RX.search(fold(s)) for s in statuses)
+                                        or (form_controls and not alerts and not invalid)):
+        _put_verified(memory, "form_state", "refilled", durability="ephemeral", channel="page_events", step=step)
+        memory["_form_dirty"] = False
     return memory
+
+
+def _held_stamp(text: str, statuses: list[str]) -> str:
+    for blob in [text] + statuses:
+        m = _HELD_RX.search(blob)
+        if m:
+            return m.group(1)
+    return ""
+
+
+def _candidate_stamp(memory: Mapping[str, Any]) -> str:
+    for h in reversed(list(memory.get("unverified_hypotheses") or [])):
+        if isinstance(h, Mapping) and h.get("key") == "stamp_candidate" and STAMP_RX.fullmatch(str(h.get("value") or "")):
+            return str(h["value"])
+    return ""
+
+
+def _promote_stamp(memory: dict[str, Any], stamp: str, *, step: int, how: str) -> None:
+    _put_verified(memory, "selected_stamp", stamp, durability="durable", channel="lock_unlock", step=step,
+                  exact_text=stamp)
+    memory["verified_facts"]["selected_stamp"]["evidence"]["how"] = how
+    memory["unverified_hypotheses"][:] = [
+        h for h in memory["unverified_hypotheses"] if not (isinstance(h, Mapping) and h.get("key") == "stamp_candidate")
+    ]
+
+
+def _last_unlock_succeeded(memory: Mapping[str, Any]) -> bool:
+    """Hành động thật cuối cùng (bỏ qua bước chờ) là bấm «Mở chốt…» thành công -> phòng chuyển = khóa đã mở."""
+    log = memory.get("tried_actions_log") or []
+    for entry in reversed(list(log)):
+        if not isinstance(entry, Mapping) or entry.get("action_type") in ("wait", "visual_triage_shelf", ""):
+            continue
+        return bool(entry.get("ok")) and bool(_UNLOCK_BTN_RX.search(fold(entry.get("name"))))
+    return False

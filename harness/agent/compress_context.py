@@ -1,9 +1,52 @@
 """Mô-đun [5] — Nén & tổ chức ngữ cảnh gửi cho LLM ở mỗi bước (`harness/agent/compress_context.py`)."""
 from __future__ import annotations
 
+import re
 from typing import Any, Mapping
 
+from harness.agent.apollo_common import fact_items, is_active
 from harness.runtime.types import Snapshot, StepContext
+
+_TEXT_BUDGET = 2400
+_NOTES_BUDGET = 1400
+_MAX_PROMPT = 20_000
+_PICK_RX = re.compile(r"SLOT_(\d+)")
+
+
+def _block(default_prompt: str, tag: str) -> str:
+    m = re.search(rf"<{tag}>\n?(.*?)\n?</{tag}>", default_prompt, re.S)
+    return m.group(1).strip() if m else ""
+
+
+def _memory_view(memory: Mapping[str, Any]) -> str:
+    lines = []
+    for key, e in fact_items(memory):
+        if key in ("storage_rules", "librarian_request"):
+            val = str(e.get("value") or "").replace("\n", " / ")[:260]
+        else:
+            val = str(e.get("value") or "")[:80]
+        lines.append(f"- {key} = {val} [{e.get('status') or 'verified_active'}{'' if is_active(e) else ' — KHÔNG dùng'}]")
+    hyps = [h for h in (memory.get("unverified_hypotheses") or []) if isinstance(h, Mapping)]
+    for h in hyps[-4:]:
+        lines.append(f"- (chưa xác thực) {h.get('key')} = {str(h.get('value') or '')[:60]}")
+    return "\n".join(lines) or "(trống)"
+
+
+def _ref_line(r: Mapping[str, Any]) -> str:
+    parts = [str(r.get("ref")), str(r.get("role")), str(r.get("name"))[:70], str(r.get("region"))[:50]]
+    if r.get("in_dialog"):
+        parts.append("in_dialog")
+    if r.get("input_type") and r.get("input_type") not in ("button", "text"):
+        parts.append(f"type={r['input_type']}")
+    if r.get("autocomplete") and r.get("autocomplete") != "off":
+        parts.append(f"autocomplete={r['autocomplete']}")
+    if r.get("aria_invalid"):
+        parts.append("aria_invalid")
+    if r.get("checked") is not None:
+        parts.append(f"checked={r['checked']}")
+    if r.get("options"):
+        parts.append("options=" + "; ".join(str(o) for o in r["options"][:8]))
+    return " | ".join(parts)
 
 
 def compress_context(
@@ -12,27 +55,42 @@ def compress_context(
     ctx: StepContext,
     default_prompt: str,
 ) -> str:
-    """Tinh gọn `default_prompt` trước khi `harness/runtime/runner.py` gắn vào `ctx["compressed_prompt"]` cho `run_agent_step`.
+    """Prompt gọn (~30–50% của bản mặc định) nhưng giữ đủ: ủy quyền, Bộ nhớ 3 ngăn, công cụ/định tuyến,
+    ghi chú cận cảnh trong phòng, lịch sử gần nhất, alert/status, chữ hiển thị (cắt ngân sách) và TOÀN BỘ refs hiện hành.
 
-    Kiểm nhanh riêng tệp này (Quick Unit Test):
-      python -m pytest -q tests/public -k CompressContext   # $0, kiểm kiểu trả về & giới hạn 60.000 ký tự
-
-    Bản nền đang chạy (Naive Baseline):
-      Trả nguyên vẹn `default_prompt` do `harness/runtime/runner.py` dựng sẵn. Chạy đúng 100% ngay phút đầu
-      nhưng mang đầy đủ toàn bộ token A11y và lịch sử bước cũ.
-
-    Tiêu chí kiểm chứng (Verification Criteria):
-      - Phải trả chuỗi `str` không rỗng và `<= 60.000` ký tự (nếu trả sai kiểu / rỗng / quá dài / ném lỗi,
-        `harness/runtime/harness_hooks.py` sẽ tự cảnh báo và rơi an toàn về `default_prompt`).
-      - Không xóa mất các khối bằng chứng quan trọng (`<delegation>`, `<verified_facts>`, danh sách `refs` hiện tại)
-        khiến mô hình mất thông tin hoặc bịa `ref`.
-
-    [Lựa chọn kiến trúc · Architecture Choice]:
-      Cắt tỉa dòng A11y lặp nhiễu, rút gọn lịch sử hành động cũ chỉ giữ delta gần nhất, hoặc giữ nguyên
-      `default_prompt` để ưu tiên độ an toàn? Mục tiêu là giảm 30–60% token đầu vào để tiến sát ngưỡng
-      thưởng chi phí `+5` (`T <= 0,5 × T₀`) mà không làm giảm tỷ lệ vượt phòng `A`.
+    Phụ: ghi kết quả Multimodal Decision (SLOT_k) vào `ctx["apollo_pick"]` để chính sách tất định ở `agent_loop` dùng.
     """
-    # [Bước TODO 5.1]: Tùy chọn tối ưu — cắt bớt các dòng nhiễu lặp lại trong `default_prompt`
-    # nhưng giữ trọn `refs` hiện hành, `<delegation>`, `<verified_facts>` và cảnh báo `alerts`.
-    _ = (snapshot, route, ctx)
-    return default_prompt
+    m_pick = _PICK_RX.search(default_prompt or "")
+    if m_pick and isinstance(ctx, dict):
+        ctx["apollo_pick"] = int(m_pick.group(1))
+
+    delegation = _block(default_prompt, "delegation")
+    tools = _block(default_prompt, "route_and_tools")
+    room = _block(default_prompt, "room_context")
+    if len(room) > _NOTES_BUDGET + 1200:
+        head, sep, tail = room.partition("Các trường đã điền")
+        room = head[:_NOTES_BUDGET] + "\n…\n" + sep + tail[-1200:]
+
+    text = str(snapshot.get("text") or "")
+    if len(text) > _TEXT_BUDGET:
+        text = text[:_TEXT_BUDGET] + "\n…(cắt bớt)"
+    refs = "\n".join(_ref_line(r) for r in (snapshot.get("refs") or []) if isinstance(r, Mapping))
+    memory = ctx.get("memory") if isinstance(ctx.get("memory"), Mapping) else {}
+
+    out = (
+        f"<delegation>\n{delegation}\n</delegation>\n\n"
+        f"<verified_facts>\n{_memory_view(memory)}\n</verified_facts>\n\n"
+        f"<route_and_tools>\n{tools}\n</route_and_tools>\n\n"
+        f"<room_context>\n{room}\n</room_context>\n\n"
+        f"<current_snapshot>\n"
+        f"snapshot_id: {snapshot.get('snapshot_id')}\n"
+        f"alerts: {list(snapshot.get('alerts') or [])}\n"
+        f"statuses: {list(snapshot.get('statuses') or [])}\n"
+        f"visible_text:\n{text}\n\n"
+        f"interactive_refs (ref | role | name | region | ...):\n{refs}\n"
+        f"</current_snapshot>\n\n"
+        "Trả về đúng 1 hành động JSON hợp lệ (dùng ref có trong interactive_refs)."
+    )
+    if not delegation or len(out) > _MAX_PROMPT:
+        return default_prompt
+    return out

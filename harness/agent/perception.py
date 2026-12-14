@@ -8,68 +8,88 @@ from harness.runtime.types import MAX_SNAPSHOT_CHARS, RefItem, Snapshot
 
 # Ngưỡng opacity dưới mức này được xem là phần tử tàng hình (bẫy giao diện ẩn khỏi mắt người dùng)
 INVISIBLE_OPACITY = 0.05
+# Số vòng chờ tối đa khi cụm điều khiển còn `aria-busy` / còn yêu cầu mạng đang treo (mỗi vòng ~ timeout_ms)
+_SETTLE_ROUNDS = 8
+_SETTLE_TIMEOUT_MS = 1200
+
+
+def _opacity(it: Any) -> float:
+    try:
+        return float(it.get("opacity", 1.0))
+    except (TypeError, ValueError):
+        return 1.0
 
 
 def observe_page(page: Any, seq: int) -> Snapshot:
     """Thu thập `Snapshot` DOM/WAI-ARIA sạch từ trình duyệt (tách biệt hoàn toàn khỏi Working Memory).
 
-    Kiểm nhanh riêng tệp này (Quick Unit Test):
-      python -m pytest -q tests/public -k Perception   # $0, kiểm lọc opacity & cấu trúc Snapshot
-
-    Bản nền đang chạy (Naive Baseline):
-      Gọi ngay `collect_raw(page, snap_id)` và `aria_tree(page)` để luôn trả `Snapshot` hợp lệ không crash,
-      NHƯNG cố ý CHƯA chờ `wait_dom_settled(page)` (dễ đọc sớm khi cụm điều khiển đang `aria-busy="true"`)
-      và CHƯA lọc bỏ phần tử tàng hình (`opacity < 0.05`) nên Agent có thể thấy và bị dụ bấm nút ẩn.
-
-    Tiêu chí kiểm chứng (Verification Criteria):
-      - Hàm nhận đúng 2 tham số `(page, seq)` — tuyệt đối không nhận hay sửa `memory`.
-      - Chờ DOM ổn định (`wait_dom_settled` + kiểm `raw["busy"]` / `raw["pending_fetch"]`) trước khi trả kết quả.
-      - Loại bỏ 100% phần tử có `opacity < 0.05` khỏi `snapshot["refs"]`.
-      - Đính đầy đủ `fingerprint` (`role|name|region`) và giới hạn `len(snapshot["text"]) <= MAX_SNAPSHOT_CHARS`.
-
-    [Lựa chọn kiến trúc · Architecture Choice]:
-      Cân bằng thời gian chờ khoảng lặng DOM (số vòng lặp / `timeout_ms` của `wait_dom_settled`) giữa
-      độ ổn định khi gặp `aria-busy` với tốc độ toàn phiên, và quyết định có đính ghi chú số phần tử ẩn đã lọc
-      vào `snapshot["text"]` hay không.
+    Thiết kế (Apollo):
+      - Chờ khoảng lặng DOM bằng `wait_dom_settled`, rồi chụp; nếu bản chụp còn `busy` (aria-busy) hoặc
+        `pending_fetch` thì chờ thêm và chụp lại (tối đa `_SETTLE_ROUNDS` vòng) — tránh đọc sớm cụm điều khiển.
+      - Loại 100% phần tử `opacity < 0.05` (nút bẫy tàng hình) khỏi `refs`; ghi chú số phần tử đã lọc vào cuối văn bản
+        để mô hình biết trang có bẫy (không lộ ref).
+      - Giữ đủ trường ARIA (role/name/region/fingerprint/autocomplete/aria-invalid/options/...) cho router, gate và tools.
     """
     snap_id = f"s{seq}"
 
-    # [Bước TODO 2.1]: Bổ sung vòng chờ `wait_dom_settled(page)` và kiểm `raw["busy"]` / `raw["pending_fetch"]`
-    # trước khi chốt bản chụp (tránh chụp lúc cụm điều khiển đang bận cập nhật DOM).
-    _ = wait_dom_settled
-    raw = collect_raw(page, snap_id)
+    raw: dict[str, Any] = {}
+    for _ in range(_SETTLE_ROUNDS):
+        try:
+            wait_dom_settled(page, timeout_ms=_SETTLE_TIMEOUT_MS)
+        except TypeError:
+            wait_dom_settled(page)
+        except Exception:  # noqa: BLE001 — trang đang chuyển cảnh: chụp lại ở vòng sau
+            pass
+        raw = collect_raw(page, snap_id)
+        if not raw.get("busy") and not raw.get("pending_fetch"):
+            break
 
     refs: list[RefItem] = []
-    for it in raw["items"]:
-        # [Bước TODO 2.2]: Lọc bỏ các phần tử tàng hình (`float(it.get("opacity", 1.0)) < INVISIBLE_OPACITY`)
-        # để mô hình không nhìn thấy nút bẫy `opacity: 0`.
+    hidden = 0
+    for it in raw.get("items") or []:
+        if _opacity(it) < INVISIBLE_OPACITY:
+            hidden += 1
+            continue
         refs.append({
             "ref": it["ref"],
-            "role": it["role"],
-            "name": it["accessible_name"],
-            "region": it["region"],
-            "in_dialog": it["in_dialog"],
-            "tag": it["tag"],
-            "input_type": it["input_type"],
-            "native_id": it["native_id"],
-            "autocomplete": it["autocomplete"],
-            "aria_invalid": it["aria_invalid"],
-            "described_by": it["described_by"],
-            "options": it["options"],
-            "checked": it["checked"],
-            "href": it["href"],
-            "src": it["src"],
-            "opacity": it["opacity"],
-            "bbox": it["bbox"],
-            "fingerprint": it["fingerprint"],
+            "role": it.get("role", ""),
+            "name": it.get("accessible_name", ""),
+            "region": it.get("region", ""),
+            "in_dialog": bool(it.get("in_dialog")),
+            "dialog_name": it.get("dialog_name", ""),
+            "tag": it.get("tag", ""),
+            "input_type": it.get("input_type", ""),
+            "native_id": it.get("native_id", ""),
+            "label_text": it.get("label_text", ""),
+            "placeholder": it.get("placeholder", ""),
+            "autocomplete": it.get("autocomplete", ""),
+            "inputmode": it.get("inputmode", ""),
+            "aria_invalid": bool(it.get("aria_invalid")),
+            "described_by": it.get("described_by", ""),
+            "required": bool(it.get("required")),
+            "disabled": bool(it.get("disabled")),
+            "options": list(it.get("options") or []),
+            "checked": it.get("checked"),
+            "expanded": it.get("expanded"),
+            "href": it.get("href", ""),
+            "src": it.get("src", ""),
+            "alt": it.get("alt", ""),
+            "opacity": _opacity(it),
+            "bbox": it.get("bbox"),
+            "fingerprint": it.get("fingerprint") or f"{it.get('role', '')}|{it.get('accessible_name', '')}|{it.get('region', '')}",
         })
 
+    text = str(raw.get("text") or "")
+    if hidden:
+        text = f"{text}\n[perception: đã lọc {hidden} phần tử tàng hình opacity<{INVISIBLE_OPACITY}]"
     return {
         "snapshot_id": snap_id,
         "refs": refs,
-        "text": str(raw.get("text") or "")[:MAX_SNAPSHOT_CHARS],
+        "text": text[:MAX_SNAPSHOT_CHARS],
         "ax_tree": aria_tree(page),
         "alerts": list(raw.get("alerts") or []),
         "statuses": list(raw.get("statuses") or []),
         "url": str(raw.get("url") or ""),
+        "title": str(raw.get("title") or ""),
+        "busy": bool(raw.get("busy")),
     }
